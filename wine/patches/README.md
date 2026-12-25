@@ -830,3 +830,7 @@ Patch 1055 (`nsiproxy: report the link type and medium of BSD interfaces`) reads
 `getifaddrs()`, so the wired Ethernet port and Wi-Fi report their type, medium and hardware address on PS5 instead of
 `MIB_IF_TYPE_OTHER` with no address, and the connection state follows the link. `tests/test_wine_link_types.py`
 checks the branch against a model of the PS5's interfaces.
+
+Patch 2500 (`secur32/schannel: fix returned required buffer size for incomplete messages in DecryptMessage()`)
+reports the remaining size in the second `SECBUFFER_MISSING` buffer instead of 0, from upstream commit
+`35b1e7eb9a7e66c49fac8583e50186c6c21736e6`. Rust's schannel stack needs it for incomplete TLS records.

@@ -1,0 +1,55 @@
+From 35b1e7eb9a7e66c49fac8583e50186c6c21736e6 Mon Sep 17 00:00:00 2001
+From: Nikolay Sivov <nsivov@codeweavers.com>
+Date: Tue, 24 Mar 2026 22:11:38 +0100
+Subject: [PATCH] secur32/schannel: Fix returned required buffer size for
+ incomplete messages in DecryptMessage().
+
+In schan_DecryptMessage() the second SECBUFFER_MISSING buffer was filled
+from the now-empty buffer rather than the remaining size the first one
+reported, so DecryptMessage() reported a required size of 0 in the second
+buffer. Rust's schannel/native-tls stack uses that size, so incomplete
+TLS records failed to decode and TLS handshakes or reads failed.
+
+Upstream: 35b1e7eb9a7e66c49fac8583e50186c6c21736e6
+Signed-off-by: Nikolay Sivov <nsivov@codeweavers.com>
+---
+ dlls/secur32/schannel.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/secur32/schannel.c b/dlls/secur32/schannel.c
+index 3ad6be5e7382..83aea0b4737b 100644
+--- a/dlls/secur32/schannel.c
++++ b/dlls/secur32/schannel.c
+@@ -1486,13 +1486,13 @@ static void schan_decrypt_fill_buffer(PSecBufferDesc message, ULONG buffer_type,
+ static SECURITY_STATUS SEC_ENTRY schan_DecryptMessage(PCtxtHandle context_handle,
+         PSecBufferDesc message, ULONG message_seq_no, PULONG quality)
+ {
++    unsigned expected_size, remaining_size;
+     SECURITY_STATUS status = SEC_E_OK;
+     struct schan_context *ctx;
+     struct recv_params params;
+     SecBuffer *buffer;
+     SIZE_T data_size;
+     char *data;
+-    unsigned expected_size;
+     ULONG received = 0;
+     int idx;
+     unsigned char *buf_ptr;
+@@ -1517,13 +1517,13 @@ static SECURITY_STATUS SEC_ENTRY schan_DecryptMessage(PCtxtHandle context_handle
+     {
+         TRACE("Expected %u bytes, but buffer only contains %lu bytes\n", expected_size, buffer->cbBuffer);
+         buffer->BufferType = SECBUFFER_MISSING;
+-        buffer->cbBuffer = expected_size - buffer->cbBuffer;
++        buffer->cbBuffer = remaining_size = expected_size - buffer->cbBuffer;
+ 
+         /* This is a bit weird, but windows does it too */
+         idx = schan_find_sec_buffer_idx(message, 0, SECBUFFER_EMPTY);
+         buffer = &message->pBuffers[idx];
+         buffer->BufferType = SECBUFFER_MISSING;
+-        buffer->cbBuffer = expected_size - buffer->cbBuffer;
++        buffer->cbBuffer = remaining_size;
+ 
+         TRACE("Returning SEC_E_INCOMPLETE_MESSAGE\n");
+         return SEC_E_INCOMPLETE_MESSAGE;
+-- 
+2.47.0
