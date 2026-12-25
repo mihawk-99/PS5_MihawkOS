@@ -825,3 +825,12 @@ Patch 2486 (`kernelbase: ps5: terminate and reap held browser helper before laun
 2 s to reap a running held browser helper (`steamwebhelper.exe`) before creating a library game process so its GPU
 broker slot and ~1 GiB direct memory are released before the game allocates its own, while keeping `steam.exe` alive
 without a `LoadExec` handover; if game creation fails, it clears the launching guard and resumes any held helper cleanly.
+
+Patch 1055 (`nsiproxy: report the link type and medium of BSD interfaces`) reads each interface's link address from
+`getifaddrs()`, so the wired Ethernet port and Wi-Fi report their type, medium and hardware address on PS5 instead of
+`MIB_IF_TYPE_OTHER` with no address, and the connection state follows the link. `tests/test_wine_link_types.py`
+checks the branch against a model of the PS5's interfaces.
+
+Patch 2500 (`secur32/schannel: fix returned required buffer size for incomplete messages in DecryptMessage()`)
+reports the remaining size in the second `SECBUFFER_MISSING` buffer instead of 0, from upstream commit
+`35b1e7eb9a7e66c49fac8583e50186c6c21736e6`. Rust's schannel stack needs it for incomplete TLS records.

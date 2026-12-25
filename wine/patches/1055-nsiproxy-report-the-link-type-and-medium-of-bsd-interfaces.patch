@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DaviPires10 <129987530+DaviPires10@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 05:00:00 +0100
+Subject: [PATCH] nsiproxy: Report the link type and medium of BSD
+ interfaces.
+
+On a BSD-style host nsiproxy read each interface's link address from the
+NET_RT_IFLIST sysctl, at the sockaddr_dl the C library's struct
+if_msghdr puts after each message. On a PS5 that address reads as empty
+(no family, no name), so no interface matched: every one, the wired
+Ethernet port and loopback included, came out as MIB_IF_TYPE_OTHER with
+no physical address. Every interface also reported an unspecified
+physical medium, and a connected medium even when it had no link.
+
+The link address now comes from getifaddrs(), which lays it out for the
+running kernel. An Ethernet interface is MIB_IF_TYPE_ETHERNET with
+NdisPhysicalMedium802_3. An 802.11 interface is IF_TYPE_IEEE80211 with
+NdisPhysicalMediumNative802_11. Such an interface is often Ethernet to
+the link layer (FreeBSD's wlan(4), macOS's Wi-Fi), so the medium type
+its driver reports tells it apart; where the driver reports none, as on
+a PS5, a FreeBSD-style wlanN name does, and IFT_IEEE80211 counts too
+where the system defines it.
+
+Off Linux, an interface's medium is connected when its driver reports
+an active link, or, without a valid link status, while the interface
+runs. NotMediaConnected now follows the connection state.
+---
+ dlls/nsiproxy.sys/ndis.c | 153 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 151 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/nsiproxy.sys/ndis.c b/dlls/nsiproxy.sys/ndis.c
+index 5dde172..2804dae 100644
+--- a/dlls/nsiproxy.sys/ndis.c
++++ b/dlls/nsiproxy.sys/ndis.c
+@@ -63,6 +63,14 @@
+ #include <net/if_types.h>
+ #endif
+ 
++#ifdef HAVE_IFADDRS_H
++#include <ifaddrs.h>
++#endif
++
++#ifdef HAVE_NET_IF_DL_H
++#include <net/if_media.h>
++#endif
++
+ #ifdef HAVE_LINUX_WIRELESS_H
+ #include <linux/wireless.h>
+ #endif
+@@ -80,6 +88,7 @@
+ #include "nldef.h"
+ #include "ifdef.h"
+ #include "netiodef.h"
++#include "ntddndis.h"
+ #include "ddk/wdm.h"
+ #include "wine/nsi.h"
+ #include "wine/list.h"
+@@ -125,6 +134,24 @@ static struct if_entry *find_entry_from_luid( const NET_LUID *luid )
+     return NULL;
+ }
+ 
++#if defined (HAVE_NET_IF_DL_H) && defined (SIOCGIFMEDIA)
++/* The type of the interface's current medium and its status bits, when its
++ * driver reports a media word. */
++static BOOL if_get_media( int fd, const char *name, int *media, int *status )
++{
++    struct ifmediareq req;
++    size_t len = strlen( name );
++
++    if (len >= sizeof(req.ifm_name)) return FALSE;
++    memset( &req, 0, sizeof(req) );
++    memcpy( req.ifm_name, name, len + 1 );
++    if (ioctl( fd, SIOCGIFMEDIA, &req ) == -1) return FALSE;
++    *media = IFM_TYPE( req.ifm_current );
++    *status = req.ifm_status;
++    return TRUE;
++}
++#endif
++
+ #if defined (SIOCGIFHWADDR) && defined (HAVE_STRUCT_IFREQ_IFR_HWADDR)
+ static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
+ {
+@@ -196,6 +223,100 @@ err:
+     return ret;
+ }
+ 
++#elif defined (HAVE_GETIFADDRS) && defined (HAVE_NET_IF_DL_H)
++
++/* An 802.11 interface is often an Ethernet interface to the link layer
++ * (FreeBSD's wlan(4), macOS's Wi-Fi): the medium type its driver reports
++ * tells it apart, wireless 1, other media 0, or -1 when there is none to
++ * read, and then a FreeBSD-style wlanN name does. */
++static BOOL if_is_wlan_name( const char *name )
++{
++    const char *digit = name + 4;
++
++    if (strncmp( name, "wlan", 4 ) || !*digit) return FALSE;
++    for (; *digit; digit++) if (*digit < '0' || *digit > '9') return FALSE;
++    return TRUE;
++}
++
++static IFTYPE if_type_from_link( const char *name, u_char sdl_type, int wireless )
++{
++    static const struct type_lookup
++    {
++        u_char sdl_type;
++        IFTYPE mib_type;
++    } types[] =
++    {
++        { IFT_ETHER, MIB_IF_TYPE_ETHERNET },
++        { IFT_FDDI, MIB_IF_TYPE_FDDI },
++        { IFT_ISO88024, MIB_IF_TYPE_TOKENRING },
++        { IFT_ISO88025, MIB_IF_TYPE_TOKENRING },
++        { IFT_PPP, MIB_IF_TYPE_PPP },
++        { IFT_SLIP, MIB_IF_TYPE_SLIP },
++        { IFT_LOOP, MIB_IF_TYPE_LOOPBACK },
++#ifdef IFT_IEEE80211
++        { IFT_IEEE80211, IF_TYPE_IEEE80211 },
++#endif
++    };
++    IFTYPE type = MIB_IF_TYPE_OTHER;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(types); i++)
++        if (sdl_type == types[i].sdl_type)
++        {
++            type = types[i].mib_type;
++            break;
++        }
++
++    if (type == MIB_IF_TYPE_ETHERNET && (wireless == 1 || (wireless == -1 && if_is_wlan_name( name ))))
++        type = IF_TYPE_IEEE80211;
++    return type;
++}
++
++/* Whether the interface's medium is 802.11, as if_type_from_link takes it. */
++static int if_wireless_medium( const char *name )
++{
++    int wireless = -1;
++#ifdef SIOCGIFMEDIA
++    int fd, media, status;
++
++    if ((fd = socket( PF_INET, SOCK_DGRAM, 0 )) == -1) return -1;
++    if (if_get_media( fd, name, &media, &status )) wireless = media == IFM_IEEE80211;
++    close( fd );
++#endif
++    return wireless;
++}
++
++/* The link address getifaddrs() reports for the interface. The sockaddr_dl
++ * a NET_RT_IFLIST sysctl puts after each if_msghdr is not always where the
++ * C library's struct if_msghdr says (on a PS5 it reads as empty), while
++ * getifaddrs() lays it out for the running kernel. */
++static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
++{
++    struct ifaddrs *addrs, *entry;
++
++    *type = MIB_IF_TYPE_OTHER;
++    memset( phys_addr, 0, sizeof(*phys_addr) );
++
++    if (getifaddrs( &addrs )) return STATUS_TOO_MANY_OPENED_FILES;
++
++    for (entry = addrs; entry; entry = entry->ifa_next)
++    {
++        const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)entry->ifa_addr;
++
++        if (!entry->ifa_name || strcmp( entry->ifa_name, name ) || !sdl || sdl->sdl_family != AF_LINK) continue;
++
++        *type = if_type_from_link( name, sdl->sdl_type,
++                                   sdl->sdl_type == IFT_ETHER ? if_wireless_medium( name ) : -1 );
++        phys_addr->Length = sdl->sdl_alen;
++        if (phys_addr->Length > sizeof(phys_addr->Address)) phys_addr->Length = 0;
++        memcpy( phys_addr->Address, LLADDR(sdl), phys_addr->Length );
++        break;
++    }
++
++    freeifaddrs( addrs );
++    return STATUS_SUCCESS;
++}
++
+ #elif defined (HAVE_SYS_SYSCTL_H) && defined (HAVE_NET_IF_DL_H)
+ 
+ static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
+@@ -263,6 +384,17 @@ static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRE
+ }
+ #endif
+ 
++/* The physical medium Windows reports for an interface of this type. */
++static UINT if_phys_medium( UINT type )
++{
++    switch (type)
++    {
++    case MIB_IF_TYPE_ETHERNET: return NdisPhysicalMedium802_3;
++    case IF_TYPE_IEEE80211: return NdisPhysicalMediumNative802_11;
++    default: return NdisPhysicalMediumUnspecified;
++    }
++}
++
+ static WCHAR *strdupAtoW( const char *str )
+ {
+     WCHAR *ret = NULL;
+@@ -375,9 +507,26 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
+             fclose( fp );
+         }
+     }
++#elif defined(IFF_RUNNING)
++    {
++#if defined (HAVE_NET_IF_DL_H) && defined (SIOCGIFMEDIA)
++        int media, status;
++#endif
++
++        /* The link status when the driver reports a valid one, else whether
++         * the interface runs. */
++        if (data->oper_status == IfOperStatusUnknown) data->media_conn_state = MediaConnectStateUnknown;
++#if defined (HAVE_NET_IF_DL_H) && defined (SIOCGIFMEDIA)
++        else if (if_get_media( fd, entry->if_unix_name, &media, &status ) && (status & IFM_AVALID))
++            data->media_conn_state = (status & IFM_ACTIVE) ? MediaConnectStateConnected : MediaConnectStateDisconnected;
++#endif
++        else if (req.ifr_flags & IFF_RUNNING) data->media_conn_state = MediaConnectStateConnected;
++        else data->media_conn_state = MediaConnectStateDisconnected;
++    }
+ #else
+     data->media_conn_state = MediaConnectStateConnected;
+ #endif
++    data->flags.not_media_conn = data->media_conn_state == MediaConnectStateDisconnected;
+     data->unk = 0;
+ 
+     if (!ioctl( fd, SIOCGIFMTU, &req )) data->mtu = req.ifr_mtu;
+@@ -489,8 +638,8 @@ static void ifinfo_fill_entry( struct if_entry *entry, NET_LUID *key, struct nsi
+         stat->flags.hw = entry->if_type != MIB_IF_TYPE_LOOPBACK;
+         stat->flags.filter = 0;
+         stat->flags.unk = 0;
+-        stat->media_type = 0;
+-        stat->phys_medium_type = 0;
++        stat->media_type = NdisMedium802_3;
++        stat->phys_medium_type = if_phys_medium( entry->if_type );
+     }
+ }
+ 
+-- 
+2.47.0
+
